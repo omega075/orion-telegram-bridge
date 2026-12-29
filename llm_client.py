@@ -38,7 +38,7 @@ async def generate_reply(messages, *, client=None):
         if not isinstance(item, dict) or item.get("role") not in ("system", "user", "assistant") or not isinstance(item.get("content"), str) or not item["content"].strip() or len(item["content"]) > 20000:
             raise ValueError("Invalid message")
         clean.append({"role": item["role"], "content": item["content"]})
-    payload = {"model": model, "messages": clean, "max_tokens": 512, "stream": False}
+    payload = {"model": model, "messages": clean, "max_tokens": 2048, "stream": False}
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     async def request(http):
         try:
