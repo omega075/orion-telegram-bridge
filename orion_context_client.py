@@ -53,7 +53,7 @@ def validate_context(data):
             "session": {"context": session.get("context", ""), "persistent": False},
             "read_only": True}
 
-async def get_context(query, *, session_context="", last_message="", canon_top_k=2, memory_limit=2, client=None):
+async def get_context(query, *, session_context="", last_message="", canon_top_k=5, memory_limit=2, client=None):
     """Request structured context; never writes to canon or memory."""
     url, token, timeout = configuration()
     if not isinstance(query, str) or not 0 < len(query.strip()) <= 2000:
