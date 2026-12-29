@@ -19,16 +19,24 @@ Session:
     Temporary in-memory history
 """
 
+import tempfile
+from pathlib import Path
+import edge_tts
 import asyncio
 import json
 import logging
 import os
 
 import httpx
+from telegram.ext import CallbackQueryHandler
 
 from dotenv import load_dotenv
 
-from telegram import Update
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -79,7 +87,74 @@ MEMORY_LIMIT = 2
 CONVERSATIONS = {}
 
 CONVERSATION_LOCKS = {}
+# Orion Prime - Telegram TTS
+TTS_VOICE = "es-PR-KarinaNeural"
+TTS_MAX_CHARS = 4000
+TTS_CACHE_LIMIT = 30
 
+TTS_MESSAGES = {}
+def escuchar_button(message_id):
+    async def escuchar_callback(update, context):
+    if not authorized(update):
+        return
+
+    query = update.callback_query
+
+    if query is None or query.message is None:
+        return
+
+    await query.answer()
+
+    try:
+        message_id = int(query.data.split(":")[1])
+    except (ValueError, IndexError, AttributeError):
+        return
+
+    if message_id != query.message.message_id:
+        return
+
+    chat_id = query.message.chat_id
+
+    text = TTS_MESSAGES.get((chat_id, message_id))
+
+    if not text:
+        await query.message.reply_text(
+            "El texto ya no está disponible para audio."
+        )
+        return
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio_path = Path(tmp) / "orion_voice.mp3"
+
+            communicate = edge_tts.Communicate(
+                text=text[:TTS_MAX_CHARS],
+                voice=TTS_VOICE,
+            )
+
+            await communicate.save(str(audio_path))
+
+            with audio_path.open("rb") as audio:
+                await context.bot.send_voice(
+                    chat_id=chat_id,
+                    voice=audio,
+                    reply_to_message_id=message_id,
+                )
+
+    except Exception:
+        log.exception("Edge TTS failed")
+
+        await query.message.reply_text(
+            "No pude generar el audio."
+        )
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                text="🔊 Escuchar",
+                callback_data=f"orion_tts:{message_id}",
+            )
+        ]
+    ])
 
 # ==========================================
 # ORION IDENTITY
@@ -681,7 +756,17 @@ async def message(
                 position + MAX_TELEGRAM_MESSAGE
             ]
 
-            await incoming.reply_text(chunk)
+            sent = await incoming.reply_text(chunk)
+
+TTS_MESSAGES[(sent.chat_id, sent.message_id)] = chunk
+
+while len(TTS_MESSAGES) > TTS_CACHE_LIMIT:
+    oldest = next(iter(TTS_MESSAGES))
+    TTS_MESSAGES.pop(oldest, None)
+
+await sent.edit_reply_markup(
+    reply_markup=escuchar_button(sent.message_id)
+)
 
 
 # ==========================================
@@ -727,6 +812,12 @@ def main():
     )
 
     app.add_handler(
+    CallbackQueryHandler(
+        escuchar_callback,
+        pattern=r"^orion_tts:\d+$",
+    )
+)
+    app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
             message,
@@ -738,7 +829,7 @@ def main():
     )
 
     app.run_polling(
-        allowed_updates=["message"],
+        allowed_updates=["message", "callback_query"],
         drop_pending_updates=False,
     )
 
