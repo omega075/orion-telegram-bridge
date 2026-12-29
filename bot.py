@@ -96,7 +96,7 @@ CONVERSATION_LOCKS = {}
 # EDGE TTS CONFIGURATION
 # ==========================================
 
-TTS_VOICE = "es-PR-KarinaNeural"
+TTS_VOICE = "es-PR-VictorNeural"
 
 TTS_MAX_CHARS = 4000
 
