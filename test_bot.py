@@ -5,7 +5,7 @@ Offline unit tests for bot.py.
 Run:
     python -m unittest -v test_bot.py
 
-No real Telegram, FreeLLMAPI or Orion MCP calls.
+No real Telegram, Edge TTS, FreeLLMAPI or Orion MCP calls.
 """
 
 import asyncio
@@ -60,6 +60,14 @@ def load_bot():
     telegram = types.ModuleType("telegram")
     telegram.Update = type("Update", (), {})
 
+    telegram.InlineKeyboardButton = MagicMock(
+        side_effect=lambda **kwargs: kwargs
+    )
+
+    telegram.InlineKeyboardMarkup = MagicMock(
+        side_effect=lambda keyboard: keyboard
+    )
+
     ext = types.ModuleType("telegram.ext")
 
     ext.ContextTypes = types.SimpleNamespace(
@@ -74,6 +82,12 @@ def load_bot():
 
     ext.MessageHandler = MagicMock(
         side_effect=lambda *args: ("message", args)
+    )
+
+    ext.CallbackQueryHandler = MagicMock(
+        side_effect=lambda *args, **kwargs: (
+            "callback", args, kwargs
+        )
     )
 
     ext.filters = types.SimpleNamespace(
@@ -102,17 +116,24 @@ def load_bot():
         )
     )
 
+    edge_tts = types.ModuleType("edge_tts")
+    edge_tts.Communicate = MagicMock()
+
     modules = {
         "dotenv": dotenv,
         "telegram": telegram,
         "telegram.ext": ext,
         "llm_client": llm,
+        "edge_tts": edge_tts,
     }
 
     spec = importlib.util.spec_from_file_location(
         "orion_bot_v03_under_test",
         BOT_PATH,
     )
+
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Cannot load bot.py")
 
     module = importlib.util.module_from_spec(spec)
 
@@ -140,6 +161,12 @@ def fake_update(
     chat_type="private",
     text="Hola Orion",
 ):
+    sent_message = types.SimpleNamespace(
+        chat_id=ALLOWED_USER_ID,
+        message_id=123,
+        edit_reply_markup=AsyncMock(),
+    )
+
     return types.SimpleNamespace(
         effective_user=(
             types.SimpleNamespace(id=user_id)
@@ -153,9 +180,44 @@ def fake_update(
         ),
         effective_message=types.SimpleNamespace(
             text=text,
-            reply_text=AsyncMock(),
+            reply_text=AsyncMock(
+                return_value=sent_message
+            ),
         ),
     )
+
+
+def fake_callback(
+    user_id=ALLOWED_USER_ID,
+    message_id=123,
+    callback_data=None,
+):
+    message = types.SimpleNamespace(
+        chat_id=ALLOWED_USER_ID,
+        message_id=message_id,
+        reply_text=AsyncMock(),
+    )
+
+    query = types.SimpleNamespace(
+        data=(
+            callback_data
+            if callback_data is not None
+            else f"orion_tts:{message_id}"
+        ),
+        message=message,
+        answer=AsyncMock(),
+    )
+
+    update = fake_update(user_id=user_id)
+    update.callback_query = query
+
+    context = types.SimpleNamespace(
+        bot=types.SimpleNamespace(
+            send_voice=AsyncMock()
+        )
+    )
+
+    return update, context, query, message
 
 
 def run(coroutine):
@@ -168,6 +230,24 @@ def mock_context(bot):
         "retrieve_orion_context",
         new_callable=AsyncMock,
         return_value=TEST_CONTEXT,
+    )
+
+
+def mock_http_response(bot, result):
+    response = MagicMock()
+    response.raise_for_status = MagicMock()
+    response.json.return_value = result
+
+    client = AsyncMock()
+    client.post.return_value = response
+
+    context_manager = AsyncMock()
+    context_manager.__aenter__.return_value = client
+
+    return patch.object(
+        bot.httpx,
+        "AsyncClient",
+        return_value=context_manager,
     )
 
 
@@ -325,7 +405,6 @@ class CommandTests(unittest.TestCase):
 
     def test_start(self):
         bot, _, _ = load_bot()
-
         update = fake_update()
 
         run(bot.start(update, None))
@@ -339,7 +418,6 @@ class CommandTests(unittest.TestCase):
 
     def test_status(self):
         bot, _, _ = load_bot()
-
         update = fake_update()
 
         run(bot.status(update, None))
@@ -353,6 +431,7 @@ class CommandTests(unittest.TestCase):
         self.assertIn("Orion Context Broker", reply)
         self.assertIn("Cloudflare RAG", reply)
         self.assertIn("Qdrant", reply)
+        self.assertIn("Edge TTS", reply)
 
     def test_reset(self):
         bot, _, _ = load_bot()
@@ -534,7 +613,6 @@ class AIMessageTests(unittest.TestCase):
 
     def test_ai_response_with_context(self):
         bot, _, llm = load_bot()
-
         update = fake_update()
 
         with mock_context(bot) as context_mock:
@@ -556,6 +634,13 @@ class AIMessageTests(unittest.TestCase):
             "Hola Arcane."
         )
 
+        sent = (
+            update.effective_message
+            .reply_text.return_value
+        )
+
+        sent.edit_reply_markup.assert_awaited_once()
+
         self.assertEqual(
             len(bot.get_history(ALLOWED_USER_ID)),
             2,
@@ -563,7 +648,6 @@ class AIMessageTests(unittest.TestCase):
 
     def test_unauthorized_message(self):
         bot, _, llm = load_bot()
-
         update = fake_update(user_id=999)
 
         with mock_context(bot) as context_mock:
@@ -587,7 +671,6 @@ class AIMessageTests(unittest.TestCase):
 
     def test_context_error(self):
         bot, _, llm = load_bot()
-
         update = fake_update()
 
         with mock_context(bot) as context_mock:
@@ -669,6 +752,22 @@ class AIMessageTests(unittest.TestCase):
 
         update = fake_update()
 
+        counter = iter([101, 102, 103])
+        sent_messages = []
+
+        async def send_message(text):
+            sent = types.SimpleNamespace(
+                chat_id=ALLOWED_USER_ID,
+                message_id=next(counter),
+                edit_reply_markup=AsyncMock(),
+            )
+            sent_messages.append(sent)
+            return sent
+
+        update.effective_message.reply_text = AsyncMock(
+            side_effect=send_message
+        )
+
         with mock_context(bot):
             run(bot.message(update, None))
 
@@ -676,6 +775,14 @@ class AIMessageTests(unittest.TestCase):
             update.effective_message.reply_text.await_count,
             3,
         )
+
+        self.assertEqual(
+            len(sent_messages),
+            3,
+        )
+
+        for sent in sent_messages:
+            sent.edit_reply_markup.assert_awaited_once()
 
 
 # ==========================================
@@ -704,21 +811,7 @@ class ContextValidationTests(unittest.TestCase):
         }
 
         async def fake_request():
-            request = MagicMock()
-            request.raise_for_status = MagicMock()
-            request.json.return_value = result
-
-            client = AsyncMock()
-            client.post.return_value = request
-
-            context_manager = AsyncMock()
-            context_manager.__aenter__.return_value = client
-
-            with patch.object(
-                bot.httpx,
-                "AsyncClient",
-                return_value=context_manager,
-            ):
+            with mock_http_response(bot, result):
                 with patch.object(
                     bot,
                     "context_configuration",
@@ -770,21 +863,7 @@ class ContextValidationTests(unittest.TestCase):
         }
 
         async def fake_request():
-            response = MagicMock()
-            response.raise_for_status = MagicMock()
-            response.json.return_value = result
-
-            client = AsyncMock()
-            client.post.return_value = response
-
-            context_manager = AsyncMock()
-            context_manager.__aenter__.return_value = client
-
-            with patch.object(
-                bot.httpx,
-                "AsyncClient",
-                return_value=context_manager,
-            ):
+            with mock_http_response(bot, result):
                 with patch.object(
                     bot,
                     "context_configuration",
@@ -808,6 +887,236 @@ class ContextValidationTests(unittest.TestCase):
         self.assertEqual(
             context["memory"][0]["payload"]["project_id"],
             "orion_prime",
+        )
+
+
+# ==========================================
+# EDGE TTS TESTS
+# ==========================================
+
+class EdgeTTSTests(unittest.TestCase):
+
+    def test_escuchar_button(self):
+        bot, _, _ = load_bot()
+
+        keyboard = bot.escuchar_button(123)
+
+        self.assertEqual(
+            keyboard[0][0]["callback_data"],
+            "orion_tts:123",
+        )
+
+        self.assertIn(
+            "Escuchar",
+            keyboard[0][0]["text"],
+        )
+
+    def test_callback_unauthorized(self):
+        bot, _, _ = load_bot()
+
+        update, context, query, _ = fake_callback(
+            user_id=999
+        )
+
+        run(bot.escuchar_callback(update, context))
+
+        query.answer.assert_not_awaited()
+        context.bot.send_voice.assert_not_awaited()
+
+    def test_callback_missing_text(self):
+        bot, _, _ = load_bot()
+
+        update, context, _, message = fake_callback()
+
+        run(bot.escuchar_callback(update, context))
+
+        message.reply_text.assert_awaited_once()
+
+        context.bot.send_voice.assert_not_awaited()
+
+    def test_callback_message_mismatch(self):
+        bot, _, _ = load_bot()
+
+        update, context, query, _ = fake_callback()
+
+        query.data = "orion_tts:999"
+
+        run(bot.escuchar_callback(update, context))
+
+        context.bot.send_voice.assert_not_awaited()
+
+    def test_callback_invalid_data(self):
+        bot, _, _ = load_bot()
+
+        update, context, query, _ = fake_callback()
+
+        query.data = "orion_tts:invalid"
+
+        run(bot.escuchar_callback(update, context))
+
+        context.bot.send_voice.assert_not_awaited()
+
+    def test_edge_tts_generates_and_sends_voice(self):
+        bot, _, _ = load_bot()
+
+        bot.TTS_MESSAGES[
+            (ALLOWED_USER_ID, 123)
+        ] = "Hola Arcane."
+
+        update, context, _, _ = fake_callback()
+
+        async def fake_save(path):
+            Path(path).write_bytes(
+                b"fake-mp3-data"
+            )
+
+        communicate = MagicMock()
+
+        communicate.save = AsyncMock(
+            side_effect=fake_save
+        )
+
+        with patch.object(
+            bot.edge_tts,
+            "Communicate",
+            return_value=communicate,
+        ) as tts_mock:
+
+            run(bot.escuchar_callback(update, context))
+
+        tts_mock.assert_called_once_with(
+            text="Hola Arcane.",
+            voice=bot.TTS_VOICE,
+        )
+
+        communicate.save.assert_awaited_once()
+
+        context.bot.send_voice.assert_awaited_once()
+
+        kwargs = (
+            context.bot.send_voice
+            .await_args.kwargs
+        )
+
+        self.assertEqual(
+            kwargs["chat_id"],
+            ALLOWED_USER_ID,
+        )
+
+        self.assertEqual(
+            kwargs["reply_to_message_id"],
+            123,
+        )
+
+    def test_tts_failure_reports_error(self):
+        bot, _, _ = load_bot()
+
+        bot.TTS_MESSAGES[
+            (ALLOWED_USER_ID, 123)
+        ] = "Hola Arcane."
+
+        update, context, _, message = fake_callback()
+
+        communicate = MagicMock()
+
+        communicate.save = AsyncMock(
+            side_effect=RuntimeError(
+                "TTS unavailable"
+            )
+        )
+
+        with patch.object(
+            bot.edge_tts,
+            "Communicate",
+            return_value=communicate,
+        ):
+            with patch.object(
+                bot.log,
+                "exception",
+            ):
+                run(bot.escuchar_callback(update, context))
+
+        context.bot.send_voice.assert_not_awaited()
+
+        message.reply_text.assert_awaited_once_with(
+            "No pude generar el audio."
+        )
+
+    def test_button_failure_preserves_text(self):
+        bot, _, _ = load_bot()
+
+        update = fake_update()
+
+        sent = types.SimpleNamespace(
+            chat_id=ALLOWED_USER_ID,
+            message_id=123,
+            edit_reply_markup=AsyncMock(
+                side_effect=RuntimeError(
+                    "Telegram error"
+                )
+            ),
+        )
+
+        update.effective_message.reply_text = AsyncMock(
+            return_value=sent
+        )
+
+        with mock_context(bot):
+            with patch.object(
+                bot.log,
+                "exception",
+            ):
+                run(bot.message(update, None))
+
+        update.effective_message.reply_text.assert_awaited_once_with(
+            "Hola Arcane."
+        )
+
+        self.assertNotIn(
+            (ALLOWED_USER_ID, 123),
+            bot.TTS_MESSAGES,
+        )
+
+    def test_tts_cache_limit(self):
+        bot, _, llm = load_bot()
+
+        bot.TTS_CACHE_LIMIT = 2
+
+        llm.generate_reply.return_value = (
+            "A" * 8500
+        )
+
+        update = fake_update()
+
+        counter = iter([101, 102, 103])
+
+        async def send_message(text):
+            return types.SimpleNamespace(
+                chat_id=ALLOWED_USER_ID,
+                message_id=next(counter),
+                edit_reply_markup=AsyncMock(),
+            )
+
+        update.effective_message.reply_text = AsyncMock(
+            side_effect=send_message
+        )
+
+        with mock_context(bot):
+            run(bot.message(update, None))
+
+        self.assertEqual(
+            len(bot.TTS_MESSAGES),
+            2,
+        )
+
+        self.assertNotIn(
+            (ALLOWED_USER_ID, 101),
+            bot.TTS_MESSAGES,
+        )
+
+        self.assertIn(
+            (ALLOWED_USER_ID, 103),
+            bot.TTS_MESSAGES,
         )
 
 
@@ -852,11 +1161,14 @@ class StartupTests(unittest.TestCase):
 
         self.assertEqual(
             app.add_handler.call_count,
-            4,
+            5,
         )
 
         app.run_polling.assert_called_once_with(
-            allowed_updates=["message"],
+            allowed_updates=[
+                "message",
+                "callback_query",
+            ],
             drop_pending_updates=False,
         )
 
