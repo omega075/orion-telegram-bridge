@@ -444,9 +444,19 @@ async def message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             while len(TTS_MESSAGES) > TTS_CACHE_LIMIT:
                 oldest = next(iter(TTS_MESSAGES))
                 TTS_MESSAGES.pop(oldest, None)
-            await sent.edit_reply_markup(
-                reply_markup=escuchar_button(sent.message_id)
-            )
+                        try:
+                await sent.edit_reply_markup(
+                    reply_markup=escuchar_button(sent.message_id)
+                )
+            except Exception:
+                log.exception(
+                    "Failed to attach TTS button to message %s",
+                    sent.message_id,
+                )
+                TTS_MESSAGES.pop(
+                    (sent.chat_id, sent.message_id),
+                    None,
+                )
 
 
 # ==========================================
